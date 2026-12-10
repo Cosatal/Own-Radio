@@ -23,8 +23,18 @@ const SLOT_ENQUEUE: usize = 3;
 /// Slots forwarded by each wrapper (more than either interface has; unused ones are never called).
 const SLOTS: usize = 32;
 /// The logo's entry in ttdb_ui.ttpf (the zlib-compressed mip of the donor texture).
-// The second signature is the differential THE VAULT candidate; verify it in the wheel.
-const DONORS: [(u64, u32); 2] = [(0x0DE2_B600, 55_167), (0x10BE_C000, 6_525)];
+/// Wheel key, file offset and compressed size for each donor texture.
+const DONORS: [(u64, u64, u32); 3] = [
+    (0x4565_E746_0CD7_1E92, 0x0DE2_B600, 55_167),
+    (0xA9F0_C7E3_951A_62E2, 0x211D_E700, 22_242), // AfroBank FM, marker 9.
+    (0x2C53_5709_27DD_EFFB, 0x08E5_E900, 36_224), // Gloriana Blues Radio, marker 10, inferred wheel index 8.
+];
+
+pub const INDEPENDENT_LOGOS: usize = DONORS.len();
+
+pub fn wheel_key(index: usize) -> u64 {
+    DONORS.get(index).unwrap_or(&DONORS[0]).0
+}
 const LOGO_SIZE: usize = 65_536;
 const OPTION_MEMORY_SOURCE: u64 = 0x40_0000;
 
@@ -36,8 +46,8 @@ static FACTORY_VTABLE: AtomicUsize = AtomicUsize::new(0);
 static QUEUE_VTABLE: AtomicUsize = AtomicUsize::new(0);
 /// N25: every file object of ttdb_ui.ttpf (it is opened several times; N24 kept only the last one).
 static UI_FILES: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
-static LOGO_DATA: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
-static REPLACED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static LOGO_DATA: [AtomicUsize; INDEPENDENT_LOGOS] = [const { AtomicUsize::new(0) }; INDEPENDENT_LOGOS];
+static REPLACED: [AtomicU64; INDEPENDENT_LOGOS] = [const { AtomicU64::new(0) }; INDEPENDENT_LOGOS];
 
 #[repr(C)]
 struct Wrapper {
@@ -191,10 +201,6 @@ fn replacement_request(request: usize) -> Option<[u8; 0x80]> {
     let packed = q(0x30) as u32;
     let unpacked = q(0x18) as u32;
     let options = q(0);
-    if offset == DONORS[1].0 && options & OPTION_MEMORY_SOURCE == 0 {
-        let armed = LOGO_DATA[1].load(Relaxed) != 0;
-        log(&format!("logo probe: offset=0x{offset:X} packed={packed} unpacked={unpacked} options=0x{options:X} armed={armed}"));
-    }
     let index = donor_for_request(offset, packed, unpacked, options)?;
     let data = LOGO_DATA[index].load(Relaxed);
     if data == 0 {
@@ -210,7 +216,7 @@ fn replacement_request(request: usize) -> Option<[u8; 0x80]> {
     copy[0x18..0x1C].copy_from_slice(&(LOGO_SIZE as u32).to_le_bytes());
     copy[0x30..0x34].copy_from_slice(&(LOGO_SIZE as u32).to_le_bytes());
     if REPLACED[index].fetch_add(1, Relaxed) == 0 {
-        log(&format!("logo: station {} texture replaced at 0x{:X}", index + 1, DONORS[index].0));
+        log(&format!("logo: station {} texture replaced at 0x{:X}", index + 1, DONORS[index].1));
     }
     Some(copy)
 }
@@ -219,7 +225,7 @@ fn donor_for_request(offset: u64, packed: u32, unpacked: u32, options: u64) -> O
     if unpacked != LOGO_SIZE as u32 || options != 1 {
         return None;
     }
-    DONORS.iter().position(|&signature| signature == (offset, packed))
+    DONORS.iter().position(|&(_, source, size)| (source, size) == (offset, packed))
 }
 
 fn prepare_logo(index: usize, path: &std::path::Path) {
@@ -267,7 +273,11 @@ fn prepare_logo(index: usize, path: &std::path::Path) {
 /// Points the game's import at ours. Must run before the game asks for the factory (0x01D8E4F0).
 pub fn install(game: usize, paths: &[std::path::PathBuf]) {
     for (index, path) in paths.iter().enumerate() {
-        prepare_logo(index, path);
+        if index != 0 && path == &paths[0] {
+            log(&format!("logo: station {} uses the original donor image (no distinct PNG path)", index + 1));
+        } else {
+            prepare_logo(index, path);
+        }
     }
     if mem::u64(game + FACTORY_GLOBAL).is_some_and(|f| f != 0) {
         log("logo: the game already has its DirectStorage factory: too late to wrap it, nothing replaced");
@@ -311,15 +321,18 @@ pub fn install(game: usize, paths: &[std::path::PathBuf]) {
 
 #[cfg(test)]
 mod tests {
-    use super::{donor_for_request, OPTION_MEMORY_SOURCE};
+    use super::*;
 
     #[test]
     fn matches_only_exact_file_texture_signatures() {
-        assert_eq!(donor_for_request(0x0DE2_B600, 55_167, 65_536, 1), Some(0));
-        assert_eq!(donor_for_request(0x10BE_C000, 6_525, 65_536, 1), Some(1));
-        assert_eq!(donor_for_request(0x10BE_C000, 6_524, 65_536, 1), None);
-        assert_eq!(donor_for_request(0x10BE_C000, 6_525, 65_535, 1), None);
-        assert_eq!(donor_for_request(0x10BE_C000, 6_525, 65_536, OPTION_MEMORY_SOURCE), None);
+        for (index, &(key, offset, packed)) in DONORS.iter().enumerate() {
+            assert_eq!(wheel_key(index), key);
+            assert_eq!(donor_for_request(offset, packed, 65_536, 1), Some(index));
+            assert_eq!(donor_for_request(offset, packed + 1, 65_536, 1), None);
+            assert_eq!(donor_for_request(offset, packed, 65_535, 1), None);
+            assert_eq!(donor_for_request(offset, packed, 65_536, OPTION_MEMORY_SOURCE), None);
+        }
+        assert_eq!(wheel_key(3), wheel_key(0));
     }
 
     #[test]

@@ -645,8 +645,6 @@ unsafe fn resolve_name(r: *mut hook::Regs) {
     r.rax = name.object.get().copied().unwrap_or(0) as u64;
 }
 
-const LOGO_KEY: u64 = 0x4565_E746_0CD7_1E92; // station 39's f8
-const VAULT_LOGO_KEY: u64 = 0x718D_C4E9_1203_7335;
 fn place_name_hook(game: usize) {
     let what = "name call 0x00C3F5FB";
     log(&format!("hook: placing {what}"));
@@ -686,7 +684,7 @@ fn add_info_entry(e: usize, hash: u32, name_key: u32, remaining: usize) -> Optio
     // f4: the wheel's text key for the name; ours, answered by `name_call`.
     entry[4..8].copy_from_slice(&name_key.to_le_bytes());
     // N3 logo 1: the logo key of station 39 (hidden, never on the wheel), in place of WKTT's.
-    let logo_key = if name_key == NAME_KEY + 1 { VAULT_LOGO_KEY } else { LOGO_KEY };
+    let logo_key = logo::wheel_key((name_key - NAME_KEY) as usize);
     entry[8..16].copy_from_slice(&logo_key.to_le_bytes());
     let count = ((n + 1) as u16).to_le_bytes();
     let ok = if cap > n && cap <= 0x1000 {
@@ -907,7 +905,7 @@ unsafe fn run_worker() -> u32 {
     }).collect());
     let folder = SELF_PATH.get().and_then(|path| path.parent()).unwrap_or_else(|| std::path::Path::new("."));
     let logo_paths: Vec<_> = stations.iter().map(|station| folder.join(&station.logo_file)).collect();
-    if stations.len() > 2 {
+    if stations.len() > logo::INDEPENDENT_LOGOS {
         log("logo: additional custom stations share the first wheel texture");
     }
 
