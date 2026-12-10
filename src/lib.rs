@@ -172,7 +172,7 @@ struct StationSettings {
 impl Default for StationSettings {
     fn default() -> Self {
         Self {
-            library: media::Library { folder: music_folder(), shuffle: true, volume: 0.7 },
+            library: media::Library { folder: music_folder(), shuffle: true, volume: 0.7, artist_first: false },
             name: "CLAUDE RADIO FM".into(),
             logo_file: "logo.png".into(),
         }
@@ -291,6 +291,11 @@ fn parse_settings(text: &str) -> Settings {
             "logo_file" if !value.trim_matches('"').trim().is_empty() => {
                 station.logo_file = PathBuf::from(value.trim_matches('"'));
             }
+            "filename_order" => match value {
+                "artist-title" => station.library.artist_first = true,
+                "title-artist" => station.library.artist_first = false,
+                _ => log(&format!("settings: filename_order = {value} is not valid")),
+            },
             "volume" => match value.parse::<f64>() {
                 Ok(v) if v.is_finite() => station.library.volume = v.clamp(0.0, 100.0) / 100.0,
                 _ => log(&format!("settings: volume = {value} is not a number (0 to 100)")),
@@ -390,7 +395,6 @@ fn set_radio_volume(car: (u64, u64), volume: f32) -> bool {
     native(SET_ENTITY_RADIO_VOLUME, &[car.0, car.1, volume.to_bits() as u64, 0])[0] & 0xFF != 0
 }
 
-static PATCH_LAST_TRY: AtomicU64 = AtomicU64::new(0);
 fn game_in_front() -> bool {
     let mut pid = 0u32;
     // SAFETY: plain Win32 queries; `pid` is ours.
@@ -419,7 +423,7 @@ fn update_radio() {
     LAST_CHECK.store(now, Relaxed);
     if let Ok(mut guard) = STATE.try_lock() {
         if let Some(s) = guard.as_mut() {
-            tick(s, now);
+            tick(s);
         }
     }
 }
@@ -520,49 +524,59 @@ struct StationName {
 /// Bytes of the template object copied (the vtable at +0, the string at +0x08; the rest unknown).
 const TEXT_OBJECT_SIZE: usize = 0x40;
 
-/// Car HUD title/artist: keys from the game's natives while Own Radio is tuned in; text from the file name.
-struct TrackTextHook {
+/// A fresh pair of localization keys invalidates cached wheel text on track or station changes.
+struct TrackText {
     station_hash: u32,
-    song_key: u32,
-    artist_key: u32,
     artist: String,
     title: String,
-    /// N10: game text objects whose string pointer [+0x08] is ours: (object, old pointer, our pointer).
-    patched: Vec<(usize, u64, u64)>,
-    /// N11: name_call passes tried (max 10) and keys done (bit 1 title, bit 2 artist).
-    patch_attempts: u8,
-    done_keys: u8,
+    keys: [u32; 2],
+    objects: [usize; 2],
 }
-static TRACK_TEXT: Mutex<Option<TrackTextHook>> = Mutex::new(None);
-/// Title/artist substitution at the localization path (0x0375D28C) only while a local track is shown.
-static TRACK_SUBSTITUTE: AtomicBool = AtomicBool::new(false);
-fn sync_track_text(station_hash: u32, song_key: u32, artist_key: u32, artist: String, title: String) {
-    let mut guard = TRACK_TEXT.lock().unwrap_or_else(|e| e.into_inner());
-    if guard.as_ref().is_some_and(|t| {
-        t.station_hash == station_hash && t.song_key == song_key && t.artist_key == artist_key && t.artist == artist && t.title == title
-    }) {
-        TRACK_SUBSTITUTE.store(true, Relaxed);
+
+static TRACK_TEXT: Mutex<Option<TrackText>> = Mutex::new(None);
+static NEXT_TRACK_KEY: AtomicU64 = AtomicU64::new(0xDB00_0000);
+const TRACK_TEXT_CALL: usize = 0x0375_D28C;
+
+fn sync_track_text(station_hash: u32, artist: String, title: String) {
+    let mut track = TRACK_TEXT.lock().unwrap_or_else(|e| e.into_inner());
+    if track.as_ref().is_some_and(|t| t.station_hash == station_hash && t.artist == artist && t.title == title) {
         return;
     }
-    if let Some(old) = guard.as_mut() {
-        restore_track_patches(old);
-    }
-    *guard = Some(TrackTextHook {
-        station_hash,
-        song_key,
-        artist_key,
-        artist,
-        title,
-        patched: Vec::new(),
-        patch_attempts: 0,
-        done_keys: 0,
-    });
-    TRACK_SUBSTITUTE.store(true, Relaxed);
+    let key = NEXT_TRACK_KEY.fetch_add(2, Relaxed) as u32;
+    *track = Some(TrackText { station_hash, artist, title, keys: [key, key + 1], objects: [0; 2] });
 }
 
 fn clear_track_text() {
-    // Restore the borrowed strings when the track changes.
-    TRACK_SUBSTITUTE.store(false, Relaxed);
+    *TRACK_TEXT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+unsafe extern "C" fn track_text_call(r: *mut hook::Regs) {
+    if guard_callback("track text", || resolve_track_text(r)).is_none() {
+        (*r).rax = 0;
+    }
+}
+
+unsafe fn resolve_track_text(r: *mut hook::Regs) {
+    let r = &mut *r;
+    r.rax = 0;
+    let Ok(mut guard) = TRACK_TEXT.try_lock() else { return };
+    let Some(track) = guard.as_mut() else { return };
+    let Some(index) = track.keys.iter().position(|&key| key == r.rdx as u32) else { return };
+    if track.objects[index] == 0 {
+        let core: extern "C" fn(u64, u32, u32, u64) -> usize = std::mem::transmute(BASE.load(Relaxed) + TEXT_CORE);
+        let template_key = [CLONE_SONG_KEY, CLONE_ARTIST_KEY][index];
+        let template = core(r.rcx, template_key, r.r8 as u32, r.r9);
+        let mut bytes = [0u8; TEXT_OBJECT_SIZE];
+        if template == 0 || !mem::bytes(template, &mut bytes) {
+            return;
+        }
+        let text = if index == 0 { &track.title } else { &track.artist };
+        // The game can keep these pointers after the current track has changed.
+        let label = Box::leak(text.bytes().chain([0]).collect::<Box<[u8]>>());
+        bytes[8..16].copy_from_slice(&(label.as_ptr() as u64).to_le_bytes());
+        track.objects[index] = Box::leak(Box::new(std::mem::transmute::<[u8; TEXT_OBJECT_SIZE], [u64; TEXT_OBJECT_SIZE / 8]>(bytes))).as_ptr() as usize;
+    }
+    r.rax = track.objects[index] as u64;
 }
 
 fn station_label(value: &str) -> Option<String> {
@@ -580,80 +594,6 @@ fn station_label(value: &str) -> Option<String> {
 
 pub(crate) fn display_text(value: &str) -> String {
     value.replace(['\u{2019}', '\u{2018}', '\u{02bc}'], "'").replace('\0', "")
-}
-
-/// The NUL-ended printable ASCII string at `at` (1..=96 bytes), if there is one.
-fn ascii_at(at: usize) -> Option<String> {
-    let mut b = [0u8; 97];
-    if !mem::bytes(at, &mut b) {
-        return None;
-    }
-    let len = b.iter().position(|&c| c == 0)?;
-    (len > 0 && b[..len].iter().all(|&c| (0x20..0x7F).contains(&c))).then(|| String::from_utf8_lossy(&b[..len]).into_owned())
-}
-
-/// Worker or game thread: gives each patched object its own string back, if [+0x08] is still ours.
-fn restore_track_patches(t: &mut TrackTextHook) {
-    for (obj, old, ours) in t.patched.drain(..) {
-        if mem::u64(obj + 8) == Some(ours) && mem::write(obj + 8, &old.to_le_bytes()) {
-        }
-    }
-}
-
-/// N10, game thread (from `name_call`): the game's own text objects for the track title and
-/// artist get our strings at [+0x08], if they look like WKTT's object (same vtable, ASCII string).
-/// N12: also from the script tick (game thread), with `ctx` 0 (no wheel context) and `wktt` 0.
-unsafe fn patch_track_text(ctx: u64, wktt: usize) {
-    if !TRACK_SUBSTITUTE.load(Relaxed) {
-        return;
-    }
-    let core: extern "C" fn(u64, u32, u32, u64) -> usize = std::mem::transmute(BASE.load(Relaxed) + TEXT_CORE);
-    // The reference vtable: WKTT's text object, else our name object (a copy of it), else a lookup.
-    let reference = match (wktt, STATION_NAMES.get().and_then(|names| names.iter().find_map(|name| name.object.get().copied())).unwrap_or(0)) {
-        (0, 0) => {
-            let mut local = [0xFFFF_FFFF_0000_0000u64, 0];
-            core(local.as_mut_ptr() as u64, WKTT_HASH, 1, 0)
-        }
-        (0, name) => name,
-        (w, _) => w,
-    };
-    let Some(vtable) = mem::u64(reference) else { return };
-    let mut guard = TRACK_TEXT.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(t) = guard.as_mut() else { return };
-    if t.done_keys == 0b11 || t.patch_attempts >= 10 || (t.title.is_empty() && t.artist.is_empty()) {
-        return;
-    }
-    t.patch_attempts += 1;
-    let artist = t.artist.clone();
-    for (bit, key, text) in [(1u8, t.song_key, t.title.clone()), (2u8, t.artist_key, artist)] {
-        if t.done_keys & bit != 0 {
-            continue;
-        }
-        // N11: the title path (0x0375D280) is called with r8b = 1 and, at 0x01CD529F, a fresh local
-        // context {0xFFFFFFFF00000000}; the name call's (wheel context, r8 = 0) misses track keys.
-        let mut local = [0xFFFF_FFFF_0000_0000u64, 0];
-        let mut obj = core(local.as_mut_ptr() as u64, key, 1, 0);
-        if obj == 0 && ctx != 0 {
-            obj = core(ctx, key, 1, 0);
-        }
-        if obj == 0 || obj % 8 != 0 {
-            continue;
-        }
-        // Found: whatever happens next, this key is not tried again for this track.
-        t.done_keys |= bit;
-        let vt = mem::u64(obj);
-        let old = mem::u64(obj + 8).unwrap_or(0);
-        if vt != Some(vtable) || ascii_at(old as usize).is_none() {
-            continue;
-        }
-        let mut owned = text.clone().into_bytes();
-        owned.push(0);
-        // shortcut: leaked, the UI may still read it after a restore; a few bytes per track.
-        let ours = Box::leak(owned.into_boxed_slice()).as_ptr() as u64;
-        if mem::write(obj + 8, &ours.to_le_bytes()) {
-            t.patched.push((obj, old, ours));
-        }
-    }
 }
 
 unsafe extern "C" fn name_call(r: *mut hook::Regs) {
@@ -701,9 +641,6 @@ unsafe fn resolve_name(r: *mut hook::Regs) {
     }
     if wktt == 0 && !name.no_tracker_logged.swap(true, Relaxed) {
         log("name: WKTT lookup missed on this call, the tracker stays empty");
-    }
-    if wktt != 0 {
-        patch_track_text(r.rcx, wktt);
     }
     r.rax = name.object.get().copied().unwrap_or(0) as u64;
 }
@@ -791,9 +728,12 @@ unsafe fn track_key_call(r: *mut hook::Regs, song: bool) {
     r.rax = 0;
     let handle = [mem::u64(r.rcx as usize).unwrap_or(0), mem::u64(r.rcx as usize + 8).unwrap_or(0)];
     let ours = OURS_NOW.load(Relaxed) && handle[0] == CAR_NOW[0].load(Relaxed) && handle[1] == CAR_NOW[1].load(Relaxed) && handle[0] != 0;
-    let key = if song { CLONE_SONG_KEY } else { CLONE_ARTIST_KEY };
     if ours {
-        r.rax = key as u64;
+        if let Ok(guard) = TRACK_TEXT.try_lock() {
+            if let Some(track) = guard.as_ref() {
+                r.rax = track.keys[usize::from(!song)] as u64;
+            }
+        }
     }
 
 }
@@ -819,13 +759,20 @@ fn place_track_key_hooks(game: usize) {
             }
         }
     }
+    match hook::redirect_call(game + TRACK_TEXT_CALL, game + TEXT_CORE, track_text_call, true, "track text lookup") {
+        Ok(patch) => patches.push(patch),
+        Err(error) => {
+            log(&format!("hook: track text lookup NOT placed: {error}"));
+            return;
+        }
+    }
     match hook::write_live(&patches) {
         Ok(()) => log("hook: song/artist key calls 0x04BF3A3E / 0x04BF39DE placed"),
         Err(e) => log(&format!("hook: song/artist key calls NOT placed: {e}")),
     }
 }
 
-fn tick(s: &mut State, now: u64) {
+fn tick(s: &mut State) {
     if !s.initialized {
         let base = BASE.load(Relaxed);
         if let Some(e) = mem::u64(base + RADIO_ENTITY).filter(|&e| e != 0) {
@@ -845,6 +792,8 @@ fn tick(s: &mut State, now: u64) {
                         }
                         station.added = create_clone(base, e, index, station.hash, limit - index);
                     }
+                    let added = s.stations.iter().filter(|station| station.added).count();
+                    log(&format!("wheel: added {added} of {} custom stations (visible stock={visible}, total stock={total})", s.stations.len()));
                 }
             }
         }
@@ -884,23 +833,11 @@ fn tick(s: &mut State, now: u64) {
     }
     let player = tuned.and_then(|index| s.stations[index].player.as_ref());
     if let Some(player) = player {
-        if let Some(c) = car {
-            let song_key = native(FIND_ENTITY_RADIO_SONG_TEXT, &[c.0, c.1])[0] as u32;
-            let artist_key = native(FIND_ENTITY_RADIO_ARTIST_TEXT, &[c.0, c.1])[0] as u32;
-            if song_key != 0 && artist_key != 0 {
-                let (artist, title) = player.now_playing();
-                if artist.is_empty() && title.is_empty() {
-                    clear_track_text();
-                } else {
-                    sync_track_text(hash, song_key, artist_key, artist, title);
-                    // N12: patched from here (game thread) before the wheel reads the title; every 0.5 s, 10 tries.
-                    if now.saturating_sub(PATCH_LAST_TRY.load(Relaxed)) >= 500 {
-                        PATCH_LAST_TRY.store(now, Relaxed);
-                        // SAFETY: the script tick runs on the game's thread, as the wheel's own text calls.
-                        unsafe { patch_track_text(0, 0) };
-                    }
-                }
-            }
+        let (artist, title) = player.now_playing();
+        if artist.is_empty() && title.is_empty() {
+            clear_track_text();
+        } else {
+            sync_track_text(hash, artist, title);
         }
     }
     let to_mute = car.filter(|_| ours);
@@ -1065,6 +1002,23 @@ unsafe fn is_game_header(process: *mut c_void, base: usize) -> bool {
 #[cfg(test)]
 mod release_tests {
     use super::*;
+
+    #[test]
+    fn track_keys_change_on_station_or_metadata_change() {
+        clear_track_text();
+        let publish = |station, title: &str| {
+            sync_track_text(station, "Artist".into(), title.into());
+            TRACK_TEXT.lock().unwrap().as_ref().unwrap().keys
+        };
+        let first = publish(1, "First");
+        assert_eq!(publish(1, "First"), first);
+        let second = publish(2, "First");
+        assert_ne!(second, first);
+        assert_ne!(publish(2, "Second"), second);
+        clear_track_text();
+        assert_ne!(publish(2, "Second"), second);
+        clear_track_text();
+    }
 
     #[test]
     fn station_label_is_bounded_without_splitting_utf8() {

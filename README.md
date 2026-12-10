@@ -25,7 +25,7 @@ Own Radio adds custom stations to the GTA VI in-car radio wheel. When you tune t
 - **Default folder:** `%USERPROFILE%\Music` if `folder` in the INI is empty.
 - **Formats:** MP3, M4A, AAC, FLAC, WAV, WMA, and MP4 audio. Files are found recursively in subfolders.
 - **DRM:** Streams and downloads from Apple Music, Spotify, Deezer, and similar services are usually protected and will not play.
-- **Track labels on screen:** Title and artist tags take priority. Missing fields use `Title - Artist.ext`, or the whole file stem as the title if there is no separator. Curly apostrophes are converted to straight apostrophes.
+- **Track labels on screen:** Title and artist tags take priority. Missing fields use the filename. Set `filename_order = artist-title` for names like `Artist - Title.ext`. The default is `title-artist`. A filename without a separator supplies the title. Track labels use typographic apostrophes where the source contains an apostrophe.
 
 ## Settings
 
@@ -40,6 +40,7 @@ Boolean keys accept `on`, `off`, `yes`, `no`, `true`, `false`, or `1` / `0`.
 | `folder` | Music directory; empty = Windows Music folder |
 | `shuffle` | Random play order when on |
 | `volume` | Your music volume, 0–100 |
+| `filename_order` | `title-artist` (default) or `artist-title` for untagged files |
 | `key_next`, `key_previous` | Keys to skip tracks while tuned in and the game is focused |
 | `name` | Label on the radio wheel |
 | `logo_file` | PNG path (relative to the DLL folder or absolute) |

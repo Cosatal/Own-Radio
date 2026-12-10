@@ -42,10 +42,13 @@ fn set_playing(id: usize, player: &MediaPlayer, play: bool) -> windows::core::Re
     }
 }
 
-fn split_stem(path: &Path) -> (String, String) {
+fn split_stem(path: &Path, artist_first: bool) -> (String, String) {
     let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     stem.split_once(" - ")
-        .map(|(title, artist)| (artist.trim().to_owned(), title.trim().to_owned()))
+        .map(|(first, second)| {
+            let (artist, title) = if artist_first { (first, second) } else { (second, first) };
+            (artist.trim().to_owned(), title.trim().to_owned())
+        })
         .unwrap_or_else(|| (String::new(), stem))
 }
 
@@ -64,6 +67,7 @@ pub enum Command {
 pub struct Library {
     pub folder: PathBuf,
     pub shuffle: bool,
+    pub artist_first: bool,
     /// 0.0 to 1.0.
     pub volume: f64,
 }
@@ -123,19 +127,19 @@ fn shuffle(list: &mut [PathBuf]) {
     }
 }
 
-fn track_details(path: &Path, artist: &str, title: &str) -> (String, String) {
-    let (fallback_artist, fallback_title) = split_stem(path);
+fn track_details(path: &Path, artist: &str, title: &str, artist_first: bool) -> (Track, [&'static str; 2]) {
+    let (fallback_artist, fallback_title) = split_stem(path, artist_first);
     let artist = artist.trim();
     let title = title.trim();
     // Windows may return the file stem as a display title for an untagged file.
     let title_is_stem = artist.is_empty() && path.file_stem().is_some_and(|stem| stem == title);
-    (
-        crate::display_text(if artist.is_empty() { &fallback_artist } else { artist }),
-        crate::display_text(if title.is_empty() || title_is_stem { &fallback_title } else { title }),
-    )
+    let (artist, artist_source) = if artist.is_empty() { (fallback_artist.as_str(), "filename") } else { (artist, "tag") };
+    let (title, title_source) = if title.is_empty() || title_is_stem { (fallback_title.as_str(), "filename") } else { (title, "tag") };
+    let clean = |text: &str| text.replace(['\'', '\u{2018}', '\u{02bc}'], "\u{2019}").replace('\0', "");
+    ((clean(artist), clean(title)), [artist_source, title_source])
 }
 
-fn load(player: &MediaPlayer, path: &Path) -> windows::core::Result<(String, String)> {
+fn load(player: &MediaPlayer, path: &Path, artist_first: bool, say: &impl Fn(String)) -> windows::core::Result<Track> {
     let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(path.as_os_str()))?.get()?;
     let source = MediaSource::CreateFromStorageFile(&file.cast::<IStorageFile>()?)?;
     player.SetSource(&source.cast::<IMediaPlaybackSource>()?)?;
@@ -147,7 +151,9 @@ fn load(player: &MediaPlayer, path: &Path) -> windows::core::Result<(String, Str
             props.Title().map(|value| value.to_string()).unwrap_or_default(),
         ))
         .unwrap_or_default();
-    Ok(track_details(path, &artist, &title))
+    let (details, [artist_source, title_source]) = track_details(path, &artist, &title, artist_first);
+    say(format!("metadata: artist={:?} ({artist_source}), title={:?} ({title_source})", details.0, details.1));
+    Ok(details)
 }
 
 fn run(id: usize, library: Library, rx: Receiver<Command>, ended: Sender<Command>, track: Arc<Mutex<Track>>, say: impl Fn(String)) {
@@ -217,7 +223,7 @@ fn run(id: usize, library: Library, rx: Receiver<Command>, ended: Sender<Command
             // A file that will not play (DRM, damaged) is skipped, up to the whole list once.
             let mut tries = 0;
             loop {
-                match load(&player, &songs[at]) {
+                match load(&player, &songs[at], library.artist_first, &say) {
                     Ok(details) => {
                         loaded = true;
                         *track.lock().unwrap_or_else(|e| e.into_inner()) = details;
@@ -258,10 +264,16 @@ mod tests {
 
     #[test]
     fn prefers_tags_and_preserves_apostrophes() {
-        let path = Path::new("FFFF - Caballero ft O\u{2019}Neil.mp3");
-        assert_eq!(track_details(path, "", ""), ("Caballero ft O'Neil".into(), "FFFF".into()));
-        assert_eq!(track_details(path, "Tagged artist", "L\u{2019}histoire"), ("Tagged artist".into(), "L'histoire".into()));
-        assert_eq!(track_details(path, "", "FFFF - Caballero ft O\u{2019}Neil"), ("Caballero ft O'Neil".into(), "FFFF".into()));
-        assert_eq!(track_details(path, "", "Tagged title"), ("Caballero ft O'Neil".into(), "Tagged title".into()));
+        let path = Path::new("FFFF - Caballero ft O'Neil.mp3");
+        assert_eq!(track_details(path, "", "", false), (("Caballero ft O\u{2019}Neil".into(), "FFFF".into()), ["filename", "filename"]));
+        assert_eq!(track_details(path, "Tagged artist", "L\u{2019}histoire", true), (("Tagged artist".into(), "L\u{2019}histoire".into()), ["tag", "tag"]));
+        assert_eq!(track_details(path, "", "FFFF - Caballero ft O'Neil", false).0, ("Caballero ft O\u{2019}Neil".into(), "FFFF".into()));
+        assert_eq!(track_details(path, "", "Tagged title", false).1, ["filename", "tag"]);
+    }
+
+    #[test]
+    fn supports_artist_first_filenames() {
+        let path = Path::new("Alpha Wann - L'Histoire d'un type bien.mp3");
+        assert_eq!(track_details(path, "", "", true).0, ("Alpha Wann".into(), "L\u{2019}Histoire d\u{2019}un type bien".into()));
     }
 }
