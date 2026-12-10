@@ -23,8 +23,8 @@ const SLOT_ENQUEUE: usize = 3;
 /// Slots forwarded by each wrapper (more than either interface has; unused ones are never called).
 const SLOTS: usize = 32;
 /// The logo's entry in ttdb_ui.ttpf (the zlib-compressed mip of the donor texture).
-const LOGO_OFFSET: u64 = 0x0DE2_B600;
-const LOGO_PACKED_SIZE: u32 = 55_167;
+// The second signature is the differential THE VAULT candidate; verify it in the wheel.
+const DONORS: [(u64, u32); 2] = [(0x0DE2_B600, 55_167), (0x10BE_C000, 6_525)];
 const LOGO_SIZE: usize = 65_536;
 const OPTION_MEMORY_SOURCE: u64 = 0x40_0000;
 
@@ -36,8 +36,8 @@ static FACTORY_VTABLE: AtomicUsize = AtomicUsize::new(0);
 static QUEUE_VTABLE: AtomicUsize = AtomicUsize::new(0);
 /// N25: every file object of ttdb_ui.ttpf (it is opened several times; N24 kept only the last one).
 static UI_FILES: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
-static LOGO_DATA: AtomicUsize = AtomicUsize::new(0);
-static REPLACED: AtomicU64 = AtomicU64::new(0);
+static LOGO_DATA: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+static REPLACED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 #[repr(C)]
 struct Wrapper {
@@ -187,10 +187,9 @@ fn replacement_request(request: usize) -> Option<[u8; 0x80]> {
         return None;
     }
     let q = |o: usize| u64::from_le_bytes(raw[o..o + 8].try_into().unwrap());
-    let data = LOGO_DATA.load(Relaxed);
-    if q(0x28) != LOGO_OFFSET || q(0x30) as u32 != LOGO_PACKED_SIZE || q(0x18) as u32 != LOGO_SIZE as u32
-        || q(0) & OPTION_MEMORY_SOURCE != 0 || data == 0
-    {
+    let index = donor_for_request(q(0x28), q(0x30) as u32, q(0x18) as u32, q(0))?;
+    let data = LOGO_DATA[index].load(Relaxed);
+    if data == 0 {
         return None;
     }
     let mut copy = [0u8; 0x80];
@@ -202,14 +201,20 @@ fn replacement_request(request: usize) -> Option<[u8; 0x80]> {
     copy[0x28..0x30].fill(0);
     copy[0x18..0x1C].copy_from_slice(&(LOGO_SIZE as u32).to_le_bytes());
     copy[0x30..0x34].copy_from_slice(&(LOGO_SIZE as u32).to_le_bytes());
-    if REPLACED.fetch_add(1, Relaxed) == 0 {
-        log("logo: station texture replaced");
+    if REPLACED[index].fetch_add(1, Relaxed) == 0 {
+        log(&format!("logo: station {} texture replaced at 0x{:X}", index + 1, DONORS[index].0));
     }
     Some(copy)
 }
 
-/// Points the game's import at ours. Must run before the game asks for the factory (0x01D8E4F0).
-pub fn install(game: usize, custom: Option<&std::path::Path>) {
+fn donor_for_request(offset: u64, packed: u32, unpacked: u32, options: u64) -> Option<usize> {
+    if unpacked != LOGO_SIZE as u32 || options != 1 {
+        return None;
+    }
+    DONORS.iter().position(|&signature| signature == (offset, packed))
+}
+
+fn prepare_logo(index: usize, custom: Option<&std::path::Path>) {
     let custom_payload = custom.and_then(|path| {
         if !path.exists() {
             return None;
@@ -233,7 +238,15 @@ pub fn install(game: usize, custom: Option<&std::path::Path>) {
             return;
         }
     };
-    LOGO_DATA.store(Box::leak(payload.into_boxed_slice()).as_ptr() as usize, Relaxed);
+    LOGO_DATA[index].store(Box::leak(payload.into_boxed_slice()).as_ptr() as usize, Relaxed);
+}
+
+/// Points the game's import at ours. Must run before the game asks for the factory (0x01D8E4F0).
+pub fn install(game: usize, first: &std::path::Path, second: Option<&std::path::Path>) {
+    prepare_logo(0, Some(first));
+    if let Some(path) = second {
+        prepare_logo(1, Some(path));
+    }
     if mem::u64(game + FACTORY_GLOBAL).is_some_and(|f| f != 0) {
         log("logo: the game already has its DirectStorage factory: too late to wrap it, nothing replaced");
         return;
@@ -276,6 +289,17 @@ pub fn install(game: usize, custom: Option<&std::path::Path>) {
 
 #[cfg(test)]
 mod tests {
+    use super::{donor_for_request, OPTION_MEMORY_SOURCE};
+
+    #[test]
+    fn matches_only_exact_file_texture_signatures() {
+        assert_eq!(donor_for_request(0x0DE2_B600, 55_167, 65_536, 1), Some(0));
+        assert_eq!(donor_for_request(0x10BE_C000, 6_525, 65_536, 1), Some(1));
+        assert_eq!(donor_for_request(0x10BE_C000, 6_524, 65_536, 1), None);
+        assert_eq!(donor_for_request(0x10BE_C000, 6_525, 65_535, 1), None);
+        assert_eq!(donor_for_request(0x10BE_C000, 6_525, 65_536, OPTION_MEMORY_SOURCE), None);
+    }
+
     #[test]
     fn s4k_is_a_permutation() {
         let lin: Vec<u8> = (0..65536usize).map(|i| (i / 16) as u8 ^ (i / 4096) as u8).collect();

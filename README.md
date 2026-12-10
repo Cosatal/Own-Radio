@@ -49,8 +49,8 @@ Boolean keys accept `on`, `off`, `yes`, `no`, `true`, `false`, or `1` / `0`.
 
 - **Name:** Set `name` in each station section. The name is limited to 96 UTF-8 bytes. Only use characters you expect the game UI to show; the mod normalizes some Unicode quotes to `'`.
 - **Custom logo:** PNG, 8 bits per channel (RGB or RGBA). Size 1×1 up to 2048×2048; the mod downsamples to 256×256. Maximum file size 20 MiB. Indexed-color PNGs are not supported.
-- **Placement:** Default file name `logo.png` in the DLL folder, or another path in `logo_file`. The current build uses the first numbered station's logo on all custom stations.
-- **Fallback:** An empty `logo_file` looks for `logo.png` next to the DLL. If the selected PNG is missing or invalid, the embedded logo is used.
+- **Placement:** Default file name `logo.png` in the DLL folder, or another path in `logo_file`. The test build accepts a different existing PNG for the second station and tries it on the candidate THE VAULT texture. Stations three and above share the first logo.
+- **Fallback:** An empty `logo_file` looks for `logo.png` next to the DLL. The first station uses the embedded logo if its PNG is missing or invalid. The second keeps THE VAULT when no distinct PNG is configured.
 
 ## Controls
 

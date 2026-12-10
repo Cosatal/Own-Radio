@@ -646,6 +646,7 @@ unsafe fn resolve_name(r: *mut hook::Regs) {
 }
 
 const LOGO_KEY: u64 = 0x4565_E746_0CD7_1E92; // station 39's f8
+const VAULT_LOGO_KEY: u64 = 0x718D_C4E9_1203_7335;
 fn place_name_hook(game: usize) {
     let what = "name call 0x00C3F5FB";
     log(&format!("hook: placing {what}"));
@@ -685,7 +686,8 @@ fn add_info_entry(e: usize, hash: u32, name_key: u32, remaining: usize) -> Optio
     // f4: the wheel's text key for the name; ours, answered by `name_call`.
     entry[4..8].copy_from_slice(&name_key.to_le_bytes());
     // N3 logo 1: the logo key of station 39 (hidden, never on the wheel), in place of WKTT's.
-    entry[8..16].copy_from_slice(&LOGO_KEY.to_le_bytes());
+    let logo_key = if name_key == NAME_KEY + 1 { VAULT_LOGO_KEY } else { LOGO_KEY };
+    entry[8..16].copy_from_slice(&logo_key.to_le_bytes());
     let count = ((n + 1) as u16).to_le_bytes();
     let ok = if cap > n && cap <= 0x1000 {
         mem::write(table + n * 0x18, &entry) && mem::write(e + 0x10, &count)
@@ -903,9 +905,13 @@ unsafe fn run_worker() -> u32 {
         collision: OnceLock::new(),
         no_tracker_logged: AtomicBool::new(false),
     }).collect());
-    let logo_file = SELF_PATH.get().and_then(|path| path.parent()).unwrap_or_else(|| std::path::Path::new(".")).join(&stations[0].logo_file);
-    if stations.iter().skip(1).any(|station| station.logo_file != stations[0].logo_file) {
-        log("logo: only one wheel texture is supported; additional logo files are ignored");
+    let folder = SELF_PATH.get().and_then(|path| path.parent()).unwrap_or_else(|| std::path::Path::new("."));
+    let first_logo = folder.join(&stations[0].logo_file);
+    // shortcut: the second donor is still being verified; require an explicit distinct PNG to replace it.
+    let second_logo = stations.get(1).map(|station| folder.join(&station.logo_file))
+        .filter(|path| path != &first_logo && path.is_file());
+    if stations.len() > 2 {
+        log("logo: additional custom stations share the first wheel texture");
     }
 
     // The game's image: looked for every 0.25 s for up to five minutes, then its code for 3 s
@@ -920,7 +926,7 @@ unsafe fn run_worker() -> u32 {
     }
     if game != 0 {
         // N24: at once, before the code check: the game asks for its DirectStorage factory early (N23: < 3.7 s).
-        logo::install(game, Some(&logo_file));
+        logo::install(game, &first_logo, second_logo.as_deref());
     }
     if game == 0 {
         log("game NOT found within five minutes (another game version?): Own Radio stays off");
