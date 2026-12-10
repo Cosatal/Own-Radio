@@ -1,4 +1,4 @@
-//! Own Radio adds a station for local music to the GTA VI radio wheel.
+//! Own Radio adds stations for local music to the GTA VI radio wheel.
 
 #![allow(non_snake_case, static_mut_refs, clippy::missing_safety_doc)]
 
@@ -159,23 +159,27 @@ pub(crate) fn log(line: &str) {
 // Settings
 
 struct Settings {
-    library: media::Library,
+    stations: Vec<StationSettings>,
     keys: [(i32, Command); 2],
-    station_name: String,
+}
+
+struct StationSettings {
+    library: media::Library,
+    name: String,
     logo_file: PathBuf,
 }
 
-const DEFAULT_INI: &str = "\
-folder =
-shuffle = on
-volume = 70
-key_next = PageUp
-key_previous = PageDown
-\
-station_name = CLAUDE RADIO FM
-logo_file = logo.png
-";
+impl Default for StationSettings {
+    fn default() -> Self {
+        Self {
+            library: media::Library { folder: music_folder(), shuffle: true, volume: 0.7 },
+            name: "CLAUDE RADIO FM".into(),
+            logo_file: "logo.png".into(),
+        }
+    }
+}
 
+const DEFAULT_INI: &str = include_str!("../release/own_radio.ini");
 /// The user's Music folder (%USERPROFILE%\Music).
 fn music_folder() -> PathBuf {
     std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default().join("Music")
@@ -205,54 +209,97 @@ fn key_code(name: &str) -> Option<i32> {
 }
 
 fn load_settings() -> Settings {
-    let mut settings = Settings {
-        library: media::Library { folder: music_folder(), shuffle: true, volume: 0.7 },
-        keys: [(0x21, Command::Next), (0x22, Command::Previous)],
-        station_name: "CLAUDE RADIO FM".into(),
-        logo_file: "logo.png".into(),
+    let Some(path) = SELF_PATH.get().map(|p| p.with_file_name("own_radio.ini")) else {
+        return parse_settings(DEFAULT_INI);
     };
-    let Some(path) = SELF_PATH.get().map(|p| p.with_file_name("own_radio.ini")) else { return settings };
-    let text = match std::fs::read_to_string(&path) {
-        Ok(t) => t,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let _ = std::fs::write(&path, DEFAULT_INI);
-            DEFAULT_INI.to_string()
-        }
+    match std::fs::read_to_string(&path) {
+        Ok(text) => parse_settings(&text),
         Err(error) => {
-            log(&format!("settings: could not read own_radio.ini ({error}); using defaults"));
-            return settings;
+            if error.kind() == std::io::ErrorKind::NotFound {
+                let _ = std::fs::write(&path, DEFAULT_INI);
+            } else {
+                log(&format!("settings: could not read own_radio.ini ({error}); using defaults"));
+            }
+            parse_settings(DEFAULT_INI)
         }
-    };
-    for line in text.trim_start_matches('\u{feff}').lines().map(str::trim).filter(|l| !l.starts_with(';') && !l.starts_with('#')) {
+    }
+}
+
+fn parse_settings(text: &str) -> Settings {
+    enum Section {
+        Flat,
+        General,
+        Station(u32),
+        Other,
+    }
+
+    let mut keys = [(0x21, Command::Next), (0x22, Command::Previous)];
+    let mut flat = StationSettings::default();
+    let mut stations = std::collections::BTreeMap::new();
+    let mut section = Section::Flat;
+    for line in text.trim_start_matches('\u{feff}').lines() {
+        let line = line.split(';').next().unwrap_or("").trim();
+        if line.starts_with('#') {
+            continue;
+        }
+        if let Some(header) = line.strip_prefix('[').and_then(|line| line.strip_suffix(']')) {
+            let header = header.trim().to_ascii_lowercase();
+            section = match header.as_str() {
+                "general" => Section::General,
+                _ => match header.strip_prefix("station.").and_then(|n| n.parse::<u32>().ok()) {
+                    Some(n) if n != 0 => {
+                        stations.entry(n).or_insert_with(|| StationSettings {
+                            name: if n == 1 { "CLAUDE RADIO FM".into() } else { format!("Own Radio {n}") },
+                            ..StationSettings::default()
+                        });
+                        Section::Station(n)
+                    }
+                    _ => Section::Other,
+                },
+            };
+            continue;
+        }
         let Some((key, value)) = line.split_once('=') else { continue };
-        let (key, value) = (key.trim(), value.split(';').next().unwrap_or("").trim());
-        let on = matches!(value.to_ascii_lowercase().as_str(), "on" | "yes" | "true" | "1");
+        let (key, value) = (key.trim(), value.trim());
+        if matches!(section, Section::Flat | Section::General) {
+            let slot = match key {
+                "key_next" => Some(0),
+                "key_previous" => Some(1),
+                _ => None,
+            };
+            if let Some(slot) = slot {
+                match key_code(value) {
+                    Some(code) => keys[slot].0 = code,
+                    None => log(&format!("settings: {key} = {value} is not a key")),
+                }
+                continue;
+            }
+        }
+        let station = match section {
+            Section::Flat => &mut flat,
+            Section::Station(n) => stations.get_mut(&n).unwrap(),
+            _ => continue,
+        };
         match key {
-            "folder" if !value.is_empty() => settings.library.folder = PathBuf::from(value.trim_matches('"')),
-            "shuffle" => settings.library.shuffle = on,
-            "station_name" => {
+            "folder" if !value.is_empty() => station.library.folder = PathBuf::from(value.trim_matches('"')),
+            "shuffle" => station.library.shuffle = matches!(value.to_ascii_lowercase().as_str(), "on" | "yes" | "true" | "1"),
+            "station_name" | "name" => {
                 if let Some(name) = station_label(value) {
-                    settings.station_name = name;
+                    station.name = name;
                 }
             }
             "logo_file" if !value.trim_matches('"').trim().is_empty() => {
-                settings.logo_file = PathBuf::from(value.trim_matches('"'));
+                station.logo_file = PathBuf::from(value.trim_matches('"'));
             }
             "volume" => match value.parse::<f64>() {
-                Ok(v) if v.is_finite() => settings.library.volume = v.clamp(0.0, 100.0) / 100.0,
+                Ok(v) if v.is_finite() => station.library.volume = v.clamp(0.0, 100.0) / 100.0,
                 _ => log(&format!("settings: volume = {value} is not a number (0 to 100)")),
             },
-            "key_next" | "key_previous" => {
-                let slot = ["key_next", "key_previous"].iter().position(|k| *k == key).unwrap_or(0);
-                match key_code(value) {
-                    Some(code) => settings.keys[slot].0 = code,
-                    None => log(&format!("settings: {key} = {value} is not a key")),
-                }
-            }
             _ => {}
         }
     }
-    settings
+    let stations = if stations.is_empty() { vec![flat] } else { stations.into_values().collect() };
+    Settings { stations, keys }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -312,12 +359,18 @@ fn code_ready(base: usize) -> bool {
         && NATIVES.iter().all(|&native| handler_holds(base, native))
 }
 
+struct ActiveStation {
+    hash: u32,
+    library: Option<media::Library>,
+    player: Option<Player>,
+    added: bool,
+}
+
 struct State {
-    settings: Settings,
-    player: Player,
-    /// Whether the player is tuned to our station (our music on).
-    on_ours: bool,
-    station_added: bool,
+    keys: [(i32, Command); 2],
+    stations: Vec<ActiveStation>,
+    tuned: Option<usize>,
+    initialized: bool,
     /// The car whose radio we muted, to give its sound back.
     muted: Option<(u64, u64)>,
     keys_down: [bool; 2],
@@ -375,9 +428,12 @@ fn update_radio() {
 const RADIO_ENTITY: usize = 0x0AB5_CDF8;
 const STATION_HASH: u32 = 0x3473_2615;
 const STATION_PLACE: u32 = 24000;
+// The wheel enumerates the visible prefix of the 256-entry inline station table.
+const STATION_CAPACITY: usize = (0x840 - 0x40) / 8;
+const INFO_LIMIT: usize = 256;
 /// The station whose name hash is `hash` in entity `e`: its index, object and settings.
 fn find_station(e: usize, hash: u32) -> Option<(usize, usize, usize)> {
-    let n = mem::u32(e + 0x840)?.min(256) as usize;
+    let n = mem::u32(e + 0x840)?.min(STATION_CAPACITY as u32) as usize;
     (0..n).find_map(|i| {
         let st = mem::u64(e + 0x40 + i * 8)? as usize;
         let s = mem::u64(st + 0x360)? as usize;
@@ -393,33 +449,29 @@ const STATION_SIZE: usize = 0x660;
 /// the block stays zero so any reader past the header sees no entry.
 const CLONE_SETTINGS_SIZE: usize = 0x200;
 
-fn create_clone(base: usize) {
-    let Some(e) = mem::u64(base + RADIO_ENTITY).map(|e| e as usize).filter(|&e| e != 0) else {
-        log("clone: no radio entity, nothing made");
-        return;
-    };
-    let Some(n) = mem::u32(e + 0x840).map(|n| n as usize) else { return };
-    if n >= 256 {
-        log(&format!("clone: {n} stations already (max 256), nothing made"));
-        return;
+fn create_clone(base: usize, e: usize, index: usize, hash: u32, remaining: usize) -> bool {
+    let Some(n) = mem::u32(e + 0x840).map(|n| n as usize) else { return false };
+    if n >= STATION_CAPACITY {
+        log(&format!("clone: station 0x{hash:08X} ignored (station table full)"));
+        return false;
     }
-    if let Some((i, st, _)) = find_station(e, STATION_HASH) {
-        log(&format!("clone: 0x{STATION_HASH:08X} already there (index {i}, st 0x{st:X}), nothing made"));
-        return;
+    if let Some((i, st, _)) = find_station(e, hash) {
+        log(&format!("clone: 0x{hash:08X} already there (index {i}, st 0x{st:X}), nothing made"));
+        return false;
     }
     let Some((_, _, src)) = find_station(e, WKTT_HASH) else {
         log("clone: WKTT 0x8AA15692 not found, nothing made");
-        return;
+        return false;
     };
     let mut c = vec![0u8; CLONE_SETTINGS_SIZE];
     if !mem::bytes(src, &mut c[..0x40]) {
         log("clone: WKTT settings unreadable, nothing made");
-        return;
+        return false;
     }
     let flags = u32::from_le_bytes(c[1..5].try_into().unwrap());
     c[1..5].copy_from_slice(&(flags & !0x3C).to_le_bytes()); // neither locked (bits 2-3) nor hidden (4-5)
-    c[8..12].copy_from_slice(&STATION_HASH.to_le_bytes());
-    c[0x0C..0x10].copy_from_slice(&STATION_PLACE.to_le_bytes());
+    c[8..12].copy_from_slice(&hash.to_le_bytes());
+    c[0x0C..0x10].copy_from_slice(&(STATION_PLACE + index as u32).to_le_bytes());
     // Clear the track-list count at +0x3C and its adjacent field at +0x38.
     c[0x38..0x40].fill(0);
     // shortcut: leaked on purpose; the station keeps a pointer to it ([st+0x360]) for the whole process.
@@ -433,33 +485,40 @@ fn create_clone(base: usize) {
         let st = alloc(STATION_SIZE);
         if st == 0 {
             log("clone: the game's allocator gave nothing, nothing made");
-            return;
+            return false;
         }
         ctor(st, c);
+        let Some(info_count) = add_info_entry(e, hash, NAME_KEY + index as u32, remaining) else {
+            return false;
+        };
         // The slot first, then the count (an index is only read below the count).
         let ok = mem::write(e + 0x40 + n * 8, &(st as u64).to_le_bytes()) && mem::write(e + 0x840, &(n as u32 + 1).to_le_bytes());
         if !ok {
+            let _ = mem::write(e + 0x10, &info_count.to_le_bytes());
             log("clone: writing the station array FAILED");
-            return;
+            return false;
         }
         post(st);
         // Re-sort and recount at the next radio update (0x0245DA9E), gate opened as for the reveal.
         let ok = mem::write(e + 0x978, &[1]) && mem::write(e + 0x97A, &[1]);
-        log(if ok { "station: added to radio wheel" } else { "station: failed to mark radio wheel dirty" });
+        log(&format!("station: 0x{hash:08X} {}", if ok { "added to radio wheel" } else { "failed to mark radio wheel dirty" }));
+        true
     }
 }
 
 const TEXT_CORE: usize = 0x0375_80D0;
 const NAME_KEY: u32 = 0x383C_205E;
 const NAME_CALL_SITE: usize = 0x00C3_F5FB;
-static NAME_TEXT: OnceLock<Box<[u8]>> = OnceLock::new();
-/// Our text object (0 until made): a copy of the game's "WKTT" object with its string at +0x08 ours.
-static NAME_OBJECT: AtomicUsize = AtomicUsize::new(0);
+static STATION_NAMES: OnceLock<Vec<StationName>> = OnceLock::new();
+struct StationName {
+    label: Box<[u8]>,
+    // The game can keep this pointer after the hook returns.
+    object: OnceLock<usize>,
+    collision: OnceLock<bool>,
+    no_tracker_logged: AtomicBool,
+}
 /// Bytes of the template object copied (the vtable at +0, the string at +0x08; the rest unknown).
 const TEXT_OBJECT_SIZE: usize = 0x40;
-static NAME_CHECKED: AtomicBool = AtomicBool::new(false);
-static NAME_COLLISION: AtomicBool = AtomicBool::new(false);
-static NAME_NO_TRACKER_LOGGED: AtomicBool = AtomicBool::new(false);
 
 /// Car HUD title/artist: keys from the game's natives while Own Radio is tuned in; text from the file name.
 struct TrackTextHook {
@@ -550,7 +609,7 @@ unsafe fn patch_track_text(ctx: u64, wktt: usize) {
     }
     let core: extern "C" fn(u64, u32, u32, u64) -> usize = std::mem::transmute(BASE.load(Relaxed) + TEXT_CORE);
     // The reference vtable: WKTT's text object, else our name object (a copy of it), else a lookup.
-    let reference = match (wktt, NAME_OBJECT.load(Relaxed)) {
+    let reference = match (wktt, STATION_NAMES.get().and_then(|names| names.iter().find_map(|name| name.object.get().copied())).unwrap_or(0)) {
         (0, 0) => {
             let mut local = [0xFFFF_FFFF_0000_0000u64, 0];
             core(local.as_mut_ptr() as u64, WKTT_HASH, 1, 0)
@@ -561,7 +620,7 @@ unsafe fn patch_track_text(ctx: u64, wktt: usize) {
     let Some(vtable) = mem::u64(reference) else { return };
     let mut guard = TRACK_TEXT.lock().unwrap_or_else(|e| e.into_inner());
     let Some(t) = guard.as_mut() else { return };
-    if t.station_hash != STATION_HASH || t.done_keys == 0b11 || t.patch_attempts >= 10 || (t.title.is_empty() && t.artist.is_empty()) {
+    if t.done_keys == 0b11 || t.patch_attempts >= 10 || (t.title.is_empty() && t.artist.is_empty()) {
         return;
     }
     t.patch_attempts += 1;
@@ -609,42 +668,44 @@ unsafe fn resolve_name(r: *mut hook::Regs) {
     let key = r.rdx as u32;
     let base = BASE.load(Relaxed);
     let core: extern "C" fn(u64, u32, u32, u64) -> usize = std::mem::transmute(base + TEXT_CORE);
-    if key != NAME_KEY {
-        return;
-    }
+    let Some(name) = STATION_NAMES.get()
+        .and_then(|names| names.get(key.wrapping_sub(NAME_KEY) as usize))
+    else { return };
     // r9 is the widget's text tracker: the core resets it (0x009B31B0) and fills it on a hit only
     // (0x009B30D0); the widget checks it each frame (0x00C3F40B). So the collision check is made
     // once with no tracker, and the tracker is filled by a real hit (WKTT's) before our object goes back.
-    if !NAME_CHECKED.swap(true, Relaxed) && core(r.rcx, NAME_KEY, r.r8 as u32, 0) != 0 {
-        NAME_COLLISION.store(true, Relaxed);
-        log("name: key 0x383C205E already exists in the game's text: left to the game");
-    }
-    if NAME_COLLISION.load(Relaxed) {
+    if *name.collision.get_or_init(|| {
+        let collision = core(r.rcx, key, r.r8 as u32, 0) != 0;
+        if collision {
+            log(&format!("name: key 0x{key:08X} already exists in the game's text: left to the game"));
+        }
+        collision
+    }) {
         return;
     }
     let wktt = core(r.rcx, WKTT_HASH, r.r8 as u32, r.r9);
-    let mut obj = NAME_OBJECT.load(Relaxed);
-    if obj == 0 {
+    if name.object.get().is_none() {
         // The template: WKTT's own text object.
         let mut bytes = [0u8; TEXT_OBJECT_SIZE];
         if wktt == 0 || !mem::bytes(wktt, &mut bytes) {
-            log("name: no WKTT text object to copy, the name stays empty");
+            if !name.no_tracker_logged.swap(true, Relaxed) {
+                log("name: no WKTT text object to copy, the name stays empty");
+            }
             return;
         }
-        let Some(label) = NAME_TEXT.get() else { return };
-        bytes[8..16].copy_from_slice(&(label.as_ptr() as u64).to_le_bytes());
+        bytes[8..16].copy_from_slice(&(name.label.as_ptr() as u64).to_le_bytes());
         // shortcut: leaked, 8-aligned and never freed; if the game refcounts or frees text objects this must change.
-        obj = Box::leak(Box::new(std::mem::transmute::<[u8; TEXT_OBJECT_SIZE], [u64; TEXT_OBJECT_SIZE / 8]>(bytes))).as_ptr() as usize;
-        NAME_OBJECT.store(obj, Relaxed);
-
+        name.object.get_or_init(|| {
+            Box::leak(Box::new(std::mem::transmute::<[u8; TEXT_OBJECT_SIZE], [u64; TEXT_OBJECT_SIZE / 8]>(bytes))).as_ptr() as usize
+        });
     }
-    if wktt == 0 && !NAME_NO_TRACKER_LOGGED.swap(true, Relaxed) {
+    if wktt == 0 && !name.no_tracker_logged.swap(true, Relaxed) {
         log("name: WKTT lookup missed on this call, the tracker stays empty");
     }
     if wktt != 0 {
         patch_track_text(r.rcx, wktt);
     }
-    r.rax = obj as u64;
+    r.rax = name.object.get().copied().unwrap_or(0) as u64;
 }
 
 const LOGO_KEY: u64 = 0x4565_E746_0CD7_1E92; // station 39's f8
@@ -658,48 +719,65 @@ fn place_name_hook(game: usize) {
 }
 
 const WKTT_HASH: u32 = 0x8AA1_5692;
-fn add_info_entry(e: usize) {
-    let (Some(table), Some(n), Some(cap)) = (mem::u64(e + 0x08), mem::u32(e + 0x10), mem::u32(e + 0x12)) else {
+fn add_info_entry(e: usize, hash: u32, name_key: u32, remaining: usize) -> Option<u16> {
+    let (Some(table), Some(header)) = (mem::u64(e + 0x08), mem::u32(e + 0x10)) else {
         log("station info: info table unreadable, nothing written");
-        return;
+        return None;
     };
-    let (table, n, cap) = (table as usize, (n & 0xFFFF) as usize, (cap & 0xFFFF) as usize);
-    if n > 256 {
-        log("station info: unexpected entry count");
-        return;
+    let (table, n, cap) = (table as usize, (header & 0xFFFF) as usize, (header >> 16) as usize);
+    if n >= INFO_LIMIT {
+        log("station info: table full, station ignored");
+        return None;
     }
     let mut old = vec![0u8; n * 0x18];
     if table == 0 || n == 0 || !mem::bytes(table, &mut old) {
         log("station info: info table empty or unreadable, nothing written");
-        return;
+        return None;
     }
     let hash_at = |j: usize| u32::from_le_bytes(old[j * 0x18..j * 0x18 + 4].try_into().unwrap());
-    if (0..n).any(|j| hash_at(j) == STATION_HASH) {
-        log(&format!("station info: 0x{STATION_HASH:08X} already in the info table, nothing written"));
-        return;
+    if (0..n).any(|j| hash_at(j) == hash) {
+        log(&format!("station info: 0x{hash:08X} already in the info table, nothing written"));
+        return None;
     }
     let Some(w) = (0..n).find(|&j| hash_at(j) == WKTT_HASH) else {
         log("station info: WKTT 0x8AA15692 not in the info table, nothing written");
-        return;
+        return None;
     };
     let mut entry = old[w * 0x18..(w + 1) * 0x18].to_vec();
-    entry[..4].copy_from_slice(&STATION_HASH.to_le_bytes());
+    entry[..4].copy_from_slice(&hash.to_le_bytes());
     // f4: the wheel's text key for the name; ours, answered by `name_call`.
-    entry[4..8].copy_from_slice(&NAME_KEY.to_le_bytes());
+    entry[4..8].copy_from_slice(&name_key.to_le_bytes());
     // N3 logo 1: the logo key of station 39 (hidden, never on the wheel), in place of WKTT's.
     entry[8..16].copy_from_slice(&LOGO_KEY.to_le_bytes());
     let count = ((n + 1) as u16).to_le_bytes();
     let ok = if cap > n && cap <= 0x1000 {
         mem::write(table + n * 0x18, &entry) && mem::write(e + 0x10, &count)
     } else {
-        // u64 cells: 8-aligned, like the game's own buffer.
-        let buf: &'static mut [u64] = vec![0u64; (n + 1) * 3].leak();
+        // u64 cells: 8-aligned, like the game's own buffer. Leave room for the rest of this batch.
+        let capacity = (n + remaining).min(INFO_LIMIT);
+        let buf = vec![0u64; capacity * 3].leak();
         let new = buf.as_mut_ptr() as usize;
-        let ok = mem::write(new, &old) && mem::write(new + n * 0x18, &entry) && mem::write(e + 0x08, &(new as u64).to_le_bytes()) && mem::write(e + 0x10, &count);
-        // The capacity follows only if the field looked like one.
-        ok && (cap < n || cap > 0x1000 || mem::write(e + 0x12, &count))
+        let new_header = ((capacity as u32) << 16) | (n + 1) as u32;
+        let prepared = mem::write(new, &old) && mem::write(new + n * 0x18, &entry);
+        if prepared && mem::write(e + 0x08, &(new as u64).to_le_bytes()) {
+            let committed = if (n..=0x1000).contains(&cap) {
+                mem::write(e + 0x10, &new_header.to_le_bytes())
+            } else {
+                // Preserve adjacent data if the field does not look like a capacity.
+                mem::write(e + 0x10, &count)
+            };
+            if !committed {
+                let _ = mem::write(e + 0x08, &(table as u64).to_le_bytes());
+            }
+            committed
+        } else {
+            false
+        }
     };
-    log(&if ok { format!("station info: entry for 0x{STATION_HASH:08X} added (copy of WKTT: hash, name key and logo key changed)") } else { "station info: a write FAILED".into() });
+    if !ok {
+        log("station info: a write FAILED");
+    }
+    ok.then_some(n as u16)
 }
 
 const SONG_CALL: (usize, usize) = (0x04BF_3A3E, 0x04C0_BBD0);
@@ -748,44 +826,73 @@ fn place_track_key_hooks(game: usize) {
 }
 
 fn tick(s: &mut State, now: u64) {
-    if !s.station_added {
+    if !s.initialized {
         let base = BASE.load(Relaxed);
         if let Some(e) = mem::u64(base + RADIO_ENTITY).filter(|&e| e != 0) {
             let e = e as usize;
-            if mem::u32(e + 0x964).is_some_and(|visible| visible != 0)
-                && mem::u32(e + 0x840).is_some_and(|count| (1..256).contains(&count))
-            {
-                s.station_added = true;
-                add_info_entry(e);
-                create_clone(base);
+            if let (Some(visible), Some(total)) = (mem::u32(e + 0x964), mem::u32(e + 0x840)) {
+                if visible != 0 && visible <= total && total as usize <= STATION_CAPACITY {
+                    s.initialized = true;
+                    // The visible prefix plus all existing hidden stations must fit in the inline table.
+                    let free = STATION_CAPACITY - total as usize;
+                    let info_free = mem::u32(e + 0x10)
+                        .map_or(0, |header| INFO_LIMIT.saturating_sub((header & 0xFFFF) as usize));
+                    let limit = free.min(info_free).min(s.stations.len());
+                    for (index, station) in s.stations.iter_mut().enumerate() {
+                        if index >= limit {
+                            log(&format!("clone: station 0x{:08X} ignored (radio wheel or info table has no free entry)", station.hash));
+                            continue;
+                        }
+                        station.added = create_clone(base, e, index, station.hash, limit - index);
+                    }
+                }
             }
         }
     }
     let car = car();
     let radio_on = car.is_some_and(|c| native(GET_ENTITY_RADIO_IS_ON, &[c.0, c.1, 0])[0] as u8 != 0);
-    let ours = radio_on && native(GET_PLAYER_RADIO_STATION_HASH, &[])[0] as u32 == STATION_HASH;
-    OURS_NOW.store(ours, Relaxed);
+    let hash = if radio_on { native(GET_PLAYER_RADIO_STATION_HASH, &[])[0] as u32 } else { 0 };
+    let tuned = s.stations.iter().position(|station| station.added && station.hash == hash);
+    let ours = tuned.is_some();
     let c = car.unwrap_or((0, 0));
     CAR_NOW[0].store(c.0, Relaxed);
     CAR_NOW[1].store(c.1, Relaxed);
-    if ours != s.on_ours {
-        s.on_ours = ours;
-        log(if ours { "tuned to Own Radio: your music on" } else { "off Own Radio: your music paused" });
-        s.player.send(if ours { Command::Play } else { Command::Pause });
-        if !ours {
-            clear_track_text();
+    OURS_NOW.store(ours, Relaxed);
+    if tuned != s.tuned {
+        media::TUNED.store(tuned.map_or(0, |index| index + 1), Relaxed);
+        if let Some(previous) = s.tuned {
+            if let Some(player) = &s.stations[previous].player {
+                player.send(Command::Pause);
+            }
+        }
+        clear_track_text();
+        s.tuned = tuned;
+        if let Some(index) = tuned {
+            let station = &mut s.stations[index];
+            if let Some(library) = station.library.take() {
+                station.player = Some(Player::start(index + 1, library, move |message| {
+                    log(&format!("station 0x{hash:08X}: {message}"));
+                }));
+            }
+            if let Some(player) = &station.player {
+                player.send(Command::Play);
+            }
+            log(&format!("tuned to Own Radio 0x{hash:08X}: your music on"));
+        } else {
+            log("off Own Radio: your music paused");
         }
     }
-    if s.on_ours {
+    let player = tuned.and_then(|index| s.stations[index].player.as_ref());
+    if let Some(player) = player {
         if let Some(c) = car {
             let song_key = native(FIND_ENTITY_RADIO_SONG_TEXT, &[c.0, c.1])[0] as u32;
             let artist_key = native(FIND_ENTITY_RADIO_ARTIST_TEXT, &[c.0, c.1])[0] as u32;
             if song_key != 0 && artist_key != 0 {
-                let (artist, title) = media::now_playing();
+                let (artist, title) = player.now_playing();
                 if artist.is_empty() && title.is_empty() {
                     clear_track_text();
                 } else {
-                    sync_track_text(STATION_HASH, song_key, artist_key, artist, title);
+                    sync_track_text(hash, song_key, artist_key, artist, title);
                     // N12: patched from here (game thread) before the wheel reads the title; every 0.5 s, 10 tries.
                     if now.saturating_sub(PATCH_LAST_TRY.load(Relaxed)) >= 500 {
                         PATCH_LAST_TRY.store(now, Relaxed);
@@ -796,19 +903,25 @@ fn tick(s: &mut State, now: u64) {
             }
         }
     }
-    if let (true, Some(car)) = (ours, car) {
+    let to_mute = car.filter(|_| ours);
+    if s.muted != to_mute {
+        if let Some(old) = s.muted.take() {
+            set_radio_volume(old, 1.0);
+        }
+    }
+    if let Some(car) = to_mute {
         set_radio_volume(car, 0.0);
         s.muted = Some(car);
-    } else if let Some(car) = s.muted.take() {
-        set_radio_volume(car, 1.0);
     }
     let front = ours && game_in_front();
     for i in 0..2 {
-        let (code, command) = s.settings.keys[i];
+        let (code, command) = s.keys[i];
         // SAFETY: a plain Win32 query.
         let down = unsafe { GetAsyncKeyState(code) } as u16 & 0x8000 != 0;
         if down && !s.keys_down[i] && front {
-            s.player.send(command);
+            if let Some(player) = player {
+                player.send(command);
+            }
         }
         s.keys_down[i] = down;
     }
@@ -842,11 +955,21 @@ unsafe fn run_worker() -> u32 {
         }
     }
 
-    let mut settings = load_settings();
-    let mut name = settings.station_name.as_bytes().to_vec();
-    name.push(0);
-    let _ = NAME_TEXT.set(name.into_boxed_slice());
-    let logo_file = SELF_PATH.get().and_then(|path| path.parent()).unwrap_or_else(|| std::path::Path::new(".")).join(&settings.logo_file);
+    let Settings { mut stations, keys } = load_settings();
+    if stations.len() > STATION_CAPACITY {
+        log(&format!("settings: ignoring {} stations beyond the radio table limit", stations.len() - STATION_CAPACITY));
+        stations.truncate(STATION_CAPACITY);
+    }
+    let _ = STATION_NAMES.set(stations.iter().map(|station| StationName {
+        label: station.name.bytes().chain([0]).collect(),
+        object: OnceLock::new(),
+        collision: OnceLock::new(),
+        no_tracker_logged: AtomicBool::new(false),
+    }).collect());
+    let logo_file = SELF_PATH.get().and_then(|path| path.parent()).unwrap_or_else(|| std::path::Path::new(".")).join(&stations[0].logo_file);
+    if stations.iter().skip(1).any(|station| station.logo_file != stations[0].logo_file) {
+        log("logo: only one wheel texture is supported; additional logo files are ignored");
+    }
 
     // The game's image: looked for every 0.25 s for up to five minutes, then its code for 3 s
     // steady (the runtime may still be setting it up).
@@ -860,8 +983,7 @@ unsafe fn run_worker() -> u32 {
     }
     if game != 0 {
         // N24: at once, before the code check: the game asks for its DirectStorage factory early (N23: < 3.7 s).
-        let custom = (!settings.logo_file.as_os_str().is_empty()).then_some(logo_file.as_path());
-        logo::install(game, custom);
+        logo::install(game, Some(&logo_file));
     }
     if game == 0 {
         log("game NOT found within five minutes (another game version?): Own Radio stays off");
@@ -882,12 +1004,14 @@ unsafe fn run_worker() -> u32 {
     BASE.store(game, Relaxed);
     place_track_key_hooks(game);
     place_name_hook(game);
-    let library = std::mem::replace(&mut settings.library, media::Library { folder: PathBuf::new(), shuffle: false, volume: 0.0 });
-    let player = Player::start(library, |text| log(&text));
-    // N13: the first song cued at once, paused, so its title and artist are ready before any tuning.
-    player.send(Command::Pause);
+    let stations = stations.into_iter().enumerate().map(|(index, station)| ActiveStation {
+        hash: STATION_HASH + index as u32,
+        library: Some(station.library),
+        player: None,
+        added: false,
+    }).collect();
     if let Ok(mut state) = STATE.lock() {
-        *state = Some(State { settings, player, on_ours: false, station_added: false, muted: None, keys_down: [false; 2] });
+        *state = Some(State { keys, stations, tuned: None, initialized: false, muted: None, keys_down: [false; 2] });
     }
     match hook::hook_entry(game + SCRIPT_TICK, &SCRIPT_TICK_PROLOGUE, script_entered, "script hook").and_then(|p| hook::write_live(&[p])) {
         Ok(()) => log(&format!("game found at 0x{game:X} (game_scarlett_master.exe 1.0.2.1): hook placed, natives checked")),
@@ -954,5 +1078,40 @@ mod release_tests {
     fn callback_returns_to_its_caller_after_a_panic() {
         assert_eq!(guard_callback("test", || 42), Some(42));
         assert_eq!(guard_callback("test", || -> i32 { panic!("test panic") }), None);
+    }
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use super::*;
+
+    #[test]
+    fn parses_station_sections_in_numeric_order_with_independent_defaults() {
+        let settings = parse_settings("\u{feff}[general]\nkey_next = F4\n[station.10]\nname = Jazz\nvolume = 110\n[station.2]\nname = Rock\nfolder = \"D:\\Rock\"\nlogo_file = rock.png\nshuffle = off\n[station.2]\nvolume = 25\n[unknown]\nname = ignored");
+        assert_eq!(settings.keys[0].0, 0x73);
+        assert_eq!(settings.stations.len(), 2);
+        let rock = &settings.stations[0];
+        assert_eq!(rock.name, "Rock");
+        assert_eq!(rock.library.folder, PathBuf::from("D:\\Rock"));
+        assert_eq!(rock.logo_file, PathBuf::from("rock.png"));
+        assert!(!rock.library.shuffle);
+        assert_eq!(rock.library.volume, 0.25);
+        let jazz = &settings.stations[1];
+        assert_eq!(jazz.name, "Jazz");
+        assert_eq!(jazz.library.volume, 1.0);
+        assert!(jazz.library.shuffle);
+    }
+
+    #[test]
+    fn parses_legacy_flat_keys() {
+        let settings = parse_settings("station_name = Legacy FM\nfolder = \nlogo_file = \nshuffle = no\nvolume = 35 ; percent\nkey_previous = 0x23");
+        assert_eq!(settings.keys[1].0, 0x23);
+        assert_eq!(settings.stations.len(), 1);
+        let legacy = &settings.stations[0];
+        assert_eq!(legacy.name, "Legacy FM");
+        assert_eq!(legacy.library.folder, music_folder());
+        assert_eq!(legacy.logo_file, PathBuf::from("logo.png"));
+        assert!(!legacy.library.shuffle);
+        assert_eq!(legacy.library.volume, 0.35);
     }
 }

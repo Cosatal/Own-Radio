@@ -5,7 +5,8 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use windows::core::{IInspectable, Interface, HSTRING};
@@ -17,15 +18,28 @@ use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
 
 const EXTENSIONS: [&str; 7] = ["mp3", "m4a", "aac", "flac", "wav", "wma", "mp4"];
 
-static NOW_PLAYING: OnceLock<Mutex<(String, String)>> = OnceLock::new();
+type Track = (String, String);
 
-fn now_slot() -> &'static Mutex<(String, String)> {
-    NOW_PLAYING.get_or_init(|| Mutex::new((String::new(), String::new())))
-}
+pub static TUNED: AtomicUsize = AtomicUsize::new(0);
+static OUTPUT: Mutex<Option<(usize, MediaPlayer)>> = Mutex::new(None);
 
-/// Artist and title of the currently loaded track.
-pub fn now_playing() -> (String, String) {
-    now_slot().lock().unwrap_or_else(|e| e.into_inner()).clone()
+fn set_playing(id: usize, player: &MediaPlayer, play: bool) -> windows::core::Result<()> {
+    let mut output = OUTPUT.lock().unwrap_or_else(|e| e.into_inner());
+    if play && TUNED.load(Relaxed) == id {
+        if let Some((previous, active)) = output.as_ref() {
+            if *previous != id {
+                active.Pause()?;
+            }
+        }
+        *output = Some((id, player.clone()));
+        player.Play()
+    } else {
+        player.Pause()?;
+        if output.as_ref().is_some_and(|(active, _)| *active == id) {
+            *output = None;
+        }
+        Ok(())
+    }
 }
 
 fn split_stem(path: &Path) -> (String, String) {
@@ -56,14 +70,22 @@ pub struct Library {
 
 pub struct Player {
     tx: Sender<Command>,
+    track: Arc<Mutex<Track>>,
 }
 
 impl Player {
-    pub fn start(library: Library, say: impl Fn(String) + Send + 'static) -> Self {
+    pub fn start(id: usize, library: Library, say: impl Fn(String) + Send + 'static) -> Self {
         let (tx, rx) = channel();
         let ended = tx.clone();
-        std::thread::spawn(move || run(library, rx, ended, say));
-        Self { tx }
+        let track = Arc::new(Mutex::new(Track::default()));
+        let current = Arc::clone(&track);
+        std::thread::spawn(move || run(id, library, rx, ended, current, say));
+        Self { tx, track }
+    }
+
+    /// Artist and title of the currently loaded track.
+    pub fn now_playing(&self) -> Track {
+        self.track.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn send(&self, command: Command) {
@@ -128,7 +150,7 @@ fn load(player: &MediaPlayer, path: &Path) -> windows::core::Result<(String, Str
     Ok(track_details(path, &artist, &title))
 }
 
-fn run(library: Library, rx: Receiver<Command>, ended: Sender<Command>, say: impl Fn(String)) {
+fn run(id: usize, library: Library, rx: Receiver<Command>, ended: Sender<Command>, track: Arc<Mutex<Track>>, say: impl Fn(String)) {
     // SAFETY: this thread's own apartment, for the WinRT calls below.
     let _ = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
     let player = match MediaPlayer::new() {
@@ -161,6 +183,13 @@ fn run(library: Library, rx: Receiver<Command>, ended: Sender<Command>, say: imp
             Err(RecvTimeoutError::Disconnected) => return,
         };
         // The folder is read again each time music starts with none loaded (files may be added).
+        if matches!(command, Command::Pause) && loaded {
+            if let Err(error) = set_playing(id, &player, false) {
+                say(format!("Pause: {error}"));
+            }
+            playing = false;
+            continue;
+        }
         if songs.is_empty() || (!loaded && matches!(command, Command::Play)) {
             songs = scan(&library.folder);
             if library.shuffle {
@@ -191,7 +220,7 @@ fn run(library: Library, rx: Receiver<Command>, ended: Sender<Command>, say: imp
                 match load(&player, &songs[at]) {
                     Ok(details) => {
                         loaded = true;
-                        *now_slot().lock().unwrap_or_else(|e| e.into_inner()) = details;
+                        *track.lock().unwrap_or_else(|e| e.into_inner()) = details;
                         break;
                     }
                     Err(e) => {
@@ -215,7 +244,7 @@ fn run(library: Library, rx: Receiver<Command>, ended: Sender<Command>, say: imp
             Command::Next | Command::Previous | Command::Ended => playing,
             Command::Play => true,
         };
-        let done = if play { player.Play() } else { player.Pause() };
+        let done = set_playing(id, &player, play);
         if let Err(e) = done {
             say(format!("{command:?}: {e}"));
         }

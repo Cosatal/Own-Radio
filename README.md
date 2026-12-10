@@ -1,6 +1,6 @@
 # Own Radio
 
-Own Radio adds a new station to the GTA VI in-car radio wheel. When you tune to it, the game mutes that station’s built-in audio and plays music files from a folder on your PC inside the game process (Windows Media Foundation). Nothing else opens.
+Own Radio adds custom stations to the GTA VI in-car radio wheel. When you tune to one, the game mutes that station’s built-in audio and plays music files from a folder on your PC inside the game process (Windows Media Foundation). Nothing else opens.
 
 **Target build:** `game_scarlett_master.exe` version **1.0.2.1** (Xbox build used on PC runners such as LarpCity).
 
@@ -31,7 +31,9 @@ Own Radio adds a new station to the GTA VI in-car radio wheel. When you tune to 
 
 Edit `own_radio.ini` next to `xinput1_4.dll`. Restart the game after changes.
 
-A commented example ships as `own_radio.ini` in this release folder. Boolean keys accept `on`, `off`, `yes`, `no`, `true`, `false`, or `1` / `0`.
+A commented example ships in the release folder. Use one `[station.N]` section per station, where `N` is a positive integer. Sections are loaded in numeric order. Set global hotkeys under `[general]`. The flat 1.0.0 format, including `station_name`, still works when there are no numbered station sections.
+
+Boolean keys accept `on`, `off`, `yes`, `no`, `true`, `false`, or `1` / `0`.
 
 | Key | Purpose |
 | --- | --- |
@@ -39,14 +41,14 @@ A commented example ships as `own_radio.ini` in this release folder. Boolean key
 | `shuffle` | Random play order when on |
 | `volume` | Your music volume, 0–100 |
 | `key_next`, `key_previous` | Keys to skip tracks while tuned in and the game is focused |
-| `station_name` | Label on the radio wheel |
+| `name` | Label on the radio wheel |
 | `logo_file` | PNG path (relative to the DLL folder or absolute) |
 
 ## Station name and logo
 
-- **Name:** Set `station_name`. The name is limited to 96 UTF-8 bytes. Only use characters you expect the game UI to show; the mod normalizes some Unicode quotes to `'`.
+- **Name:** Set `name` in each station section. The name is limited to 96 UTF-8 bytes. Only use characters you expect the game UI to show; the mod normalizes some Unicode quotes to `'`.
 - **Custom logo:** PNG, 8 bits per channel (RGB or RGBA). Size 1×1 up to 2048×2048; the mod downsamples to 256×256. Maximum file size 20 MiB. Indexed-color PNGs are not supported.
-- **Placement:** Default file name `logo.png` in the DLL folder, or another path in `logo_file`.
+- **Placement:** Default file name `logo.png` in the DLL folder, or another path in `logo_file`. The current build uses the first numbered station's logo on all custom stations.
 - **Fallback:** An empty `logo_file` looks for `logo.png` next to the DLL. If the selected PNG is missing or invalid, the embedded logo is used.
 
 ## Controls
@@ -56,7 +58,15 @@ While Own Radio is selected, the in-game radio volume for that station is forced
 - **Next track:** `key_next` (default Page Up)
 - **Previous track:** `key_previous` (default Page Down)
 
-Leaving the station, turning radio off, or exiting the vehicle pauses your music.
+Switching custom stations pauses the previous playlist and plays or resumes the selected one. Turning the radio off or exiting the vehicle pauses the current station.
+
+## In-game checks
+
+1. Configure two stations with distinct names, folders, volumes and track tags. Enter a vehicle and confirm both names appear next to the stock stations.
+2. Tune to the first station, skip a track, then tune to the second. Verify the second station's tracks, volume and metadata. Switch back and check that the first station resumes its track without overlapping audio.
+3. Switch to a stock station, turn off the radio, and exit the vehicle while tuned to a custom station. Check that local music stops each time and stock audio returns when selected.
+4. Restart with an unmodified flat 1.0.0 INI. Confirm that its station, shortcuts and PNG still work. Repeat with a missing PNG to check the built-in logo.
+5. Check `own_radio.log` for capacity messages if the INI requests more stations than there are free entries.
 
 ## Uninstall
 
@@ -110,7 +120,7 @@ Remove-Item Env:CARGO_ENCODED_RUSTFLAGS
 ## Known limitations
 
 - Tied to **GTA VI 1.0.2.1** (`game_scarlett_master.exe`); other patches or platforms are unsupported.
-- Adds one station cloned from WKTT; it does not replace WKTT’s slot on the wheel.
+- Custom stations are cloned from WKTT and occupy new slots. Excess stations are skipped and logged when the station or info table reaches its bound. The 256-entry inline station table includes the game's hidden stations.
 - Logo replacement must hook DirectStorage before the game creates its factory; slow disks or heavy mods that delay startup can rarely win the race (see log).
 - Hotkeys only work when the game is the foreground window.
 - GPL-3.0-or-later; hook code derives from Mandy Love / Darner `callhook`.
