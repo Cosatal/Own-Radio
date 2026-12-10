@@ -906,10 +906,7 @@ unsafe fn run_worker() -> u32 {
         no_tracker_logged: AtomicBool::new(false),
     }).collect());
     let folder = SELF_PATH.get().and_then(|path| path.parent()).unwrap_or_else(|| std::path::Path::new("."));
-    let first_logo = folder.join(&stations[0].logo_file);
-    // shortcut: the second donor is still being verified; require an explicit distinct PNG to replace it.
-    let second_logo = stations.get(1).map(|station| folder.join(&station.logo_file))
-        .filter(|path| path != &first_logo && path.is_file());
+    let logo_paths: Vec<_> = stations.iter().map(|station| folder.join(&station.logo_file)).collect();
     if stations.len() > 2 {
         log("logo: additional custom stations share the first wheel texture");
     }
@@ -926,7 +923,7 @@ unsafe fn run_worker() -> u32 {
     }
     if game != 0 {
         // N24: at once, before the code check: the game asks for its DirectStorage factory early (N23: < 3.7 s).
-        logo::install(game, &first_logo, second_logo.as_deref());
+        logo::install(game, &logo_paths);
     }
     if game == 0 {
         log("game NOT found within five minutes (another game version?): Own Radio stays off");

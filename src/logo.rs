@@ -179,7 +179,7 @@ unsafe extern "system" fn enqueue(this: *const Wrapper, req: *const u8) {
 fn replacement_request(request: usize) -> Option<[u8; 0x80]> {
     // Match the source file pointer before reading a full request.
     let file = request.checked_add(0x20).and_then(mem::u64)?;
-    if !UI_FILES.try_lock().is_ok_and(|files| files.contains(&(file as usize))) {
+    if !UI_FILES.lock().unwrap_or_else(|error| error.into_inner()).contains(&(file as usize)) {
         return None;
     }
     let mut raw = [0u8; 0x38];
@@ -187,7 +187,15 @@ fn replacement_request(request: usize) -> Option<[u8; 0x80]> {
         return None;
     }
     let q = |o: usize| u64::from_le_bytes(raw[o..o + 8].try_into().unwrap());
-    let index = donor_for_request(q(0x28), q(0x30) as u32, q(0x18) as u32, q(0))?;
+    let offset = q(0x28);
+    let packed = q(0x30) as u32;
+    let unpacked = q(0x18) as u32;
+    let options = q(0);
+    if offset == DONORS[1].0 && options & OPTION_MEMORY_SOURCE == 0 {
+        let armed = LOGO_DATA[1].load(Relaxed) != 0;
+        log(&format!("logo probe: offset=0x{offset:X} packed={packed} unpacked={unpacked} options=0x{options:X} armed={armed}"));
+    }
+    let index = donor_for_request(offset, packed, unpacked, options)?;
     let data = LOGO_DATA[index].load(Relaxed);
     if data == 0 {
         return None;
@@ -214,38 +222,52 @@ fn donor_for_request(offset: u64, packed: u32, unpacked: u32, options: u64) -> O
     DONORS.iter().position(|&signature| signature == (offset, packed))
 }
 
-fn prepare_logo(index: usize, custom: Option<&std::path::Path>) {
-    let custom_payload = custom.and_then(|path| {
-        if !path.exists() {
-            return None;
+fn prepare_logo(index: usize, path: &std::path::Path) {
+    let station = index + 1;
+    log(&format!("logo probe: station {station} PNG path={}", path.display()));
+    if index >= DONORS.len() {
+        log(&format!("logo probe: station {station} PNG skipped (no independent wheel texture)"));
+        return;
+    }
+    let decoded = guard_callback("PNG decoder", || crate::logo_png::encode_png(path).map(|linear| tile_s4k(&linear)));
+    let payload = match decoded {
+        Some(Ok(tiled)) => {
+            log(&format!("logo probe: station {station} PNG loaded OK"));
+            Some(tiled)
         }
-        match guard_callback("PNG decoder", || crate::logo_png::encode_png(path).map(|linear| tile_s4k(&linear))) {
-            Some(Ok(tiled)) => {
-                log("logo: custom PNG loaded");
-                Some(tiled)
-            }
-            Some(Err(error)) => {
-                log(&format!("logo: custom PNG rejected ({error}); using embedded logo"));
-                None
-            }
-            None => None,
+        Some(Err(error)) => {
+            log(&format!("logo probe: station {station} PNG rejected ({error})"));
+            None
         }
-    });
-    let payload = match custom_payload.map_or_else(logo_payload, Ok) {
-        Ok(p) => p,
-        Err(e) => {
-            log(&format!("logo: our DDS refused ({e}): nothing replaced"));
-            return;
+        None => {
+            log(&format!("logo probe: station {station} PNG rejected (decoder panicked)"));
+            None
         }
     };
-    LOGO_DATA[index].store(Box::leak(payload.into_boxed_slice()).as_ptr() as usize, Relaxed);
+    let payload = payload.or_else(|| {
+        if index != 0 {
+            return None;
+        }
+        match logo_payload() {
+            Ok(embedded) => {
+                log("logo probe: station 1 using embedded logo");
+                Some(embedded)
+            }
+            Err(error) => {
+                log(&format!("logo: embedded DDS rejected ({error})"));
+                None
+            }
+        }
+    });
+    if let Some(payload) = payload {
+        LOGO_DATA[index].store(Box::leak(payload.into_boxed_slice()).as_ptr() as usize, Relaxed);
+    }
 }
 
 /// Points the game's import at ours. Must run before the game asks for the factory (0x01D8E4F0).
-pub fn install(game: usize, first: &std::path::Path, second: Option<&std::path::Path>) {
-    prepare_logo(0, Some(first));
-    if let Some(path) = second {
-        prepare_logo(1, Some(path));
+pub fn install(game: usize, paths: &[std::path::PathBuf]) {
+    for (index, path) in paths.iter().enumerate() {
+        prepare_logo(index, path);
     }
     if mem::u64(game + FACTORY_GLOBAL).is_some_and(|f| f != 0) {
         log("logo: the game already has its DirectStorage factory: too late to wrap it, nothing replaced");
