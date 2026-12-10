@@ -1,0 +1,40 @@
+[package]
+name = "own-radio"
+version = "1.0.0"
+edition = "2021"
+description = "Own Radio: your own music files as the car radio in GTA VI, a standalone DLL"
+license = "GPL-3.0-or-later"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+png = "0.18.1"
+# WinRT: Windows' media player engine (media.rs).
+windows = { version = "0.58", features = [
+    "Foundation",
+    "Foundation_Collections",
+    "Media_Core", "Media_Playback", "Storage", "Storage_FileProperties", "Storage_Streams",
+    "Win32_System_WinRT",
+] }
+# Win32: the proxy, the game's image and the hook (lib.rs, hook.rs, mem.rs, as in Mandy Love).
+windows-sys = { version = "=0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Kernel",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_SystemInformation",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+debug = false
+strip = "debuginfo"
+panic = "unwind"

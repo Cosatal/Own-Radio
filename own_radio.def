@@ -1,0 +1,16 @@
+; Every export of Windows' own xinput1_4.dll, passed on to it (src\exports.rs).
+EXPORTS
+    XInputGetState=own_radio_export_0 @2
+    XInputSetState=own_radio_export_1 @3
+    XInputGetCapabilities=own_radio_export_2 @4
+    XInputEnable=own_radio_export_3 @5
+    XInputGetBatteryInformation=own_radio_export_4 @7
+    XInputGetKeystroke=own_radio_export_5 @8
+    XInputGetAudioDeviceIds=own_radio_export_6 @10
+    own_radio_export_7 @100 NONAME
+    own_radio_export_8 @101 NONAME
+    own_radio_export_9 @102 NONAME
+    own_radio_export_10 @103 NONAME
+    own_radio_export_11 @104 NONAME
+    own_radio_export_12 @108 NONAME
+    own_radio_export_13 @109 NONAME

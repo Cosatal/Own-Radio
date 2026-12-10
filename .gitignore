@@ -1,0 +1,6 @@
+target/
+tools/scratch/
+*.dll
+*.pdb
+*.log
+*.dmp
